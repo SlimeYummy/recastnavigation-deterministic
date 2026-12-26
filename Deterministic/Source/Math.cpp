@@ -21,17 +21,18 @@ DmSinCos dmSinCos(float n) {
     // Implementation based on Vec4.inl from the JoltPhysics
     // https://github.com/jrouwe/JoltPhysics/blob/master/Jolt/Math/Vec4.inl
 
-    const float N1 = 1.5703125;
-    const float N2 = 0.0004837512969970703125;
-    const float N3 = 7.549789948768648e-8;
+    // Use explicit `f` suffixes to avoid double-to-float truncation warnings under MSVC /W3 /WX.
+    const float N1 = 1.5703125f;
+    const float N2 = 0.0004837512969970703125f;
+    const float N3 = 7.549789948768648e-8f;
 
-    const float C1 = 2.443315711809948e-5;
-    const float C2 = 1.388731625493765e-3;
-    const float C3 = 4.166664568298827e-2;
+    const float C1 = 2.443315711809948e-5f;
+    const float C2 = 1.388731625493765e-3f;
+    const float C3 = 4.166664568298827e-2f;
 
-    const float S1 = -1.9515295891e-4;
-    const float S2 = 8.3321608736e-3;
-    const float S3 = 1.6666654611e-1;
+    const float S1 = -1.9515295891e-4f;
+    const float S2 = 8.3321608736e-3f;
+    const float S3 = 1.6666654611e-1f;
 
     // Make argument positive and remember sign for sin only since cos is symmetric around x (highest bit of a float is the sign bit)
     int sin_sign = int(n < 0.0) << 31;
@@ -96,11 +97,11 @@ float dmASin(float n) {
     // Implementation based on Vec4.inl from the JoltPhysics
     // https://github.com/jrouwe/JoltPhysics/blob/master/Jolt/Math/Vec4.inl
 
-    const float N1 = 4.2163199048e-2;
-    const float N2 = 2.4181311049e-2;
-    const float N3 = 4.5470025998e-2;
-    const float N4 = 7.4953002686e-2;
-    const float N5 = 1.6666752422e-1;
+    const float N1 = 4.2163199048e-2f;
+    const float N2 = 2.4181311049e-2f;
+    const float N3 = 4.5470025998e-2f;
+    const float N4 = 7.4953002686e-2f;
+    const float N5 = 1.6666752422e-1f;
 
     // Make argument positive
     int asin_sign = int(n < 0.0f) << 31;

@@ -30,9 +30,10 @@ inline float dmCeil(float n) {
 	return ceilf(n);
 }
 
-const float PI = 3.14159265358979323846264338327950288;
-const float FRAC_PI_2 = 1.57079632679489661923132169163975144;
-const float FRAC_2_PI = 0.636619772367581343075535053490057448;
+// Use explicit `f` suffixes to avoid double-to-float truncation warnings under MSVC /W3 /WX.
+const float PI = 3.14159265358979323846264338327950288f;
+const float FRAC_PI_2 = 1.57079632679489661923132169163975144f;
+const float FRAC_2_PI = 0.636619772367581343075535053490057448f;
 
 struct DmSinCos {
     float sin;

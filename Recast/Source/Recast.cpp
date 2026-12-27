@@ -21,6 +21,7 @@
 #include "RecastAlloc.h"
 #include "RecastAssert.h"
 
+#include <limits.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -308,6 +309,14 @@ bool rcCreateHeightfield(rcContext* context, rcHeightfield& heightfield, int siz
                          float cellSize, float cellHeight)
 {
 	rcIgnoreUnused(context);
+
+	// Reject non-positive dimensions, `sizeX * sizeZ` overflow, or non-positive/non-finite cell sizes.
+	if (sizeX <= 0 || sizeZ <= 0 || sizeX > INT_MAX / sizeZ ||
+		!dmIsFinite(cellSize) || cellSize <= 0.0f ||
+		!dmIsFinite(cellHeight) || cellHeight <= 0.0f)
+	{
+		return false;
+	}
 
 	heightfield.width = sizeX;
 	heightfield.height = sizeZ;

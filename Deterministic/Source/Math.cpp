@@ -1,21 +1,33 @@
 #include "Deterministic.h"
+#include <stdint.h>
+#include <string.h>
 
-const int SIGN = 0x80000000;
+// Use unsigned 32-bit values and memcpy for float bit manipulation to avoid
+// strict-aliasing UB and C++14 signed left-shift UB.
+static const uint32_t SIGN = 0x80000000u;
 
-#if defined( __GNUC__ )
-#    pragma GCC diagnostic push
-#    pragma GCC diagnostic ignored "-Wstrict-aliasing"
+#if defined(__GNUC__) || defined(__clang__)
+#define DM_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define DM_UNLIKELY_ATTR
+#elif defined(_MSVC_LANG) && _MSVC_LANG >= 202002L
+#define DM_UNLIKELY(x) (x)
+#define DM_UNLIKELY_ATTR [[unlikely]]
+#else
+#define DM_UNLIKELY(x) (x)
+#define DM_UNLIKELY_ATTR
 #endif
-int as_int(float f) {
-    return *reinterpret_cast<int*>(&f);
+
+static inline uint32_t float_to_bits(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
 }
 
-float as_float(int i) {
-    return *reinterpret_cast<float*>(&i);
+static inline float bits_to_float(uint32_t bits) {
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
 }
-#if defined( __GNUC__ )
-#    pragma GCC diagnostic pop
-#endif
 
 DmSinCos dmSinCos(float n) {
     // Implementation based on Vec4.inl from the JoltPhysics
@@ -35,11 +47,19 @@ DmSinCos dmSinCos(float n) {
     const float S3 = 1.6666654611e-1f;
 
     // Make argument positive and remember sign for sin only since cos is symmetric around x (highest bit of a float is the sign bit)
-    int sin_sign = int(n < 0.0) << 31;
+    uint32_t sin_sign = uint32_t(n < 0.0f) << 31;
     float x = fabsf(n);
 
-    // x / (PI / 2) rounded to nearest int gives us the quadrant closest to x
-    int quadrant = (int)(FRAC_2_PI * x + 0.5f);
+    // x / (PI / 2) rounded to nearest int gives us the quadrant closest to x.
+    // Guard against NaN/Inf/out-of-range inputs that would be UB when cast to int.
+    // Since x = fabsf(n) >= 0 (or NaN), !(quadrant_f < 2^31) catches NaN, +Inf, and >= 2^31 in one comparison.
+    const float quadrant_f = FRAC_2_PI * x + 0.5f;
+    if (DM_UNLIKELY(!(quadrant_f < 2147483648.0f))) DM_UNLIKELY_ATTR {
+        const float nan = bits_to_float(0x7fc00000u);
+        DmSinCos res = { nan, nan };
+        return res;
+    }
+    int quadrant = (int)quadrant_f;
 
     // Make x relative to the closest quadrant.
     // This does x = x - quadrant * PI / 2 using a two step Cody-Waite argument reduction.
@@ -75,8 +95,9 @@ DmSinCos dmSinCos(float n) {
     // XXX11b	-cos(x')	 sin(x')
     //
     // So: sin_sign = bit2, cos_sign = bit1 ^ bit2, bit1 determines if we use sin or cos Taylor expansion
-    int bit1 = quadrant << 31;
-    int bit2 = (quadrant << 30) & SIGN;
+    uint32_t uquad = (uint32_t)quadrant;
+    uint32_t bit1 = uquad << 31;
+    uint32_t bit2 = (uquad << 30) & SIGN;
 
     // Select which one of the results is sin and which one is cos
     float s = bit1 ? taylor_cos : taylor_sin;
@@ -84,12 +105,12 @@ DmSinCos dmSinCos(float n) {
 
     // Update the signs
     sin_sign = sin_sign ^ bit2;
-    int cos_sign = bit1 ^ bit2;
+    uint32_t cos_sign = bit1 ^ bit2;
 
     // Correct the signs
     DmSinCos res;
-    res.sin = as_float(as_int(s) ^ sin_sign);
-    res.cos = as_float(as_int(c) ^ cos_sign);
+    res.sin = bits_to_float(float_to_bits(s) ^ sin_sign);
+    res.cos = bits_to_float(float_to_bits(c) ^ cos_sign);
     return res;
 }
 
@@ -104,7 +125,7 @@ float dmASin(float n) {
     const float N5 = 1.6666752422e-1f;
 
     // Make argument positive
-    int asin_sign = int(n < 0.0f) << 31;
+    uint32_t asin_sign = uint32_t(n < 0.0f) << 31;
     float a = fabsf(n);
 
     // ASin is not defined outside the range [-1, 1] but it often happens that a value is slightly above 1 so we just clamp here
@@ -130,5 +151,5 @@ float dmASin(float n) {
     z = greater ? FRAC_PI_2 - (z + z) : z;
 
     // Put the sign back
-    return as_float(as_int(z) ^ asin_sign);
+    return bits_to_float(float_to_bits(z) ^ asin_sign);
 }

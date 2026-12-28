@@ -206,15 +206,139 @@ dtNavMesh::dtNavMesh() :
 	m_orig[2] = 0;
 }
 
+// Advances `ptr` across one 4-byte-aligned tile section while checking for
+// negative counts, multiplication overflow, and buffer overrun.
+static bool advanceTileSection(const unsigned char*& ptr, size_t& rem, int count, size_t elemSize, const unsigned char** out = 0)
+{
+	if (count < 0)
+		return false;
+	const size_t c = (size_t)count;
+	if (elemSize != 0 && c > ((size_t)-1 - 3) / elemSize)
+		return false;
+	const size_t bytes = (c * elemSize + 3) & ~(size_t)3;
+	if (bytes > rem)
+		return false;
+	if (out)
+		*out = ptr;
+	ptr += bytes;
+	rem -= bytes;
+	return true;
+}
+
+// Validates tile header counts, 9-section layout bounds, and internal
+// polygon / detail / BV-tree / off-mesh indices once at load time.
+static bool validateTileData(const unsigned char* data, const dtMeshHeader* header, int dataSize)
+{
+	if (!data || !header || dataSize < (int)sizeof(dtMeshHeader))
+		return false;
+	if (header->vertCount <= 0 || header->polyCount <= 0 || header->maxLinkCount <= 0 ||
+		header->detailMeshCount < 0 || header->detailMeshCount > header->polyCount ||
+		header->offMeshBase < 0 || header->offMeshBase > header->polyCount ||
+		header->offMeshConCount < 0 || header->offMeshConCount > header->polyCount - header->offMeshBase)
+		return false;
+
+	const unsigned char* d = data;
+	size_t rem = (size_t)dataSize;
+	const unsigned char *pPolys = 0, *pDetailMeshes = 0, *pDetailTris = 0, *pBvTree = 0, *pOffMesh = 0;
+	if (!advanceTileSection(d, rem, 1, sizeof(dtMeshHeader)) ||
+		!advanceTileSection(d, rem, header->vertCount, sizeof(float) * 3) ||
+		!advanceTileSection(d, rem, header->polyCount, sizeof(dtPoly), &pPolys) ||
+		!advanceTileSection(d, rem, header->maxLinkCount, sizeof(dtLink)) ||
+		!advanceTileSection(d, rem, header->detailMeshCount, sizeof(dtPolyDetail), &pDetailMeshes) ||
+		!advanceTileSection(d, rem, header->detailVertCount, sizeof(float) * 3) ||
+		!advanceTileSection(d, rem, header->detailTriCount, sizeof(unsigned char) * 4, &pDetailTris) ||
+		!advanceTileSection(d, rem, header->bvNodeCount, sizeof(dtBVNode), &pBvTree) ||
+		!advanceTileSection(d, rem, header->offMeshConCount, sizeof(dtOffMeshConnection), &pOffMesh))
+		return false;
+
+	const dtPoly* polys = (const dtPoly*)pPolys;
+	const dtPolyDetail* detailMeshes = (const dtPolyDetail*)pDetailMeshes;
+	const dtBVNode* bvTree = (const dtBVNode*)pBvTree;
+	const dtOffMeshConnection* offMeshCons = (const dtOffMeshConnection*)pOffMesh;
+
+	const unsigned int vertCount = (unsigned int)header->vertCount;
+	const unsigned int polyCount = (unsigned int)header->polyCount;
+	const unsigned int detailVertCount = (unsigned int)header->detailVertCount;
+	const unsigned int detailTriCount = (unsigned int)header->detailTriCount;
+
+	for (int i = 0; i < header->polyCount; ++i)
+	{
+		const dtPoly& p = polys[i];
+		const bool isOffMesh = p.getType() == DT_POLYTYPE_OFFMESH_CONNECTION;
+		if (isOffMesh != (i >= header->offMeshBase && i < header->offMeshBase + header->offMeshConCount))
+			return false;
+		if (isOffMesh)
+		{
+			if (p.vertCount != 2 || p.verts[0] >= vertCount || p.verts[1] >= vertCount)
+				return false;
+			continue;
+		}
+		if (p.vertCount < 3 || p.vertCount > DT_VERTS_PER_POLYGON || i >= header->detailMeshCount)
+			return false;
+		for (int j = 0; j < p.vertCount; ++j)
+		{
+			const unsigned short nei = p.neis[j];
+			if (p.verts[j] >= vertCount || (nei != 0 && (nei & DT_EXT_LINK) == 0 && (unsigned int)(nei - 1) >= polyCount))
+				return false;
+		}
+	}
+
+	for (int i = 0; i < header->detailMeshCount; ++i)
+	{
+		const dtPolyDetail& pd = detailMeshes[i];
+		if (pd.vertBase > detailVertCount || (unsigned int)pd.vertCount > detailVertCount - pd.vertBase ||
+			pd.triBase > detailTriCount || (unsigned int)pd.triCount > detailTriCount - pd.triBase)
+			return false;
+		const unsigned int nv = polys[i].vertCount;
+		for (int j = 0; j < (int)pd.triCount; ++j)
+		{
+			const unsigned char* t = &pDetailTris[(pd.triBase + (unsigned int)j) * 4];
+			for (int k = 0; k < 3; ++k)
+				if (t[k] >= nv && (unsigned int)(t[k] - nv) >= (unsigned int)pd.vertCount)
+					return false;
+		}
+	}
+
+	for (int i = 0; i < header->bvNodeCount; ++i)
+	{
+		const int idx = bvTree[i].i;
+		if (idx >= 0)
+		{
+			if (idx >= header->polyCount)
+				return false;
+		}
+		else
+		{
+			// Unsigned negation avoids INT_MIN overflow UB.
+			const unsigned int escape = 0u - (unsigned int)idx;
+			if (escape == 0 || escape > (unsigned int)(header->bvNodeCount - i))
+				return false;
+		}
+	}
+
+	for (int i = 0; i < header->offMeshConCount; ++i)
+	{
+		const unsigned int conPoly = offMeshCons[i].poly;
+		if (conPoly >= polyCount || polys[conPoly].getType() != DT_POLYTYPE_OFFMESH_CONNECTION)
+			return false;
+	}
+
+	return true;
+}
+
 dtNavMesh::~dtNavMesh()
 {
-	for (int i = 0; i < m_maxTiles; ++i)
+	// Guard against null `m_tiles` if init() failed after setting `m_maxTiles`.
+	if (m_tiles)
 	{
-		if (m_tiles[i].flags & DT_TILE_FREE_DATA)
+		for (int i = 0; i < m_maxTiles; ++i)
 		{
-			dtFree(m_tiles[i].data);
-			m_tiles[i].data = 0;
-			m_tiles[i].dataSize = 0;
+			if (m_tiles[i].flags & DT_TILE_FREE_DATA)
+			{
+				dtFree(m_tiles[i].data);
+				m_tiles[i].data = 0;
+				m_tiles[i].dataSize = 0;
+			}
 		}
 	}
 	dtFree(m_posLookup);
@@ -223,6 +347,25 @@ dtNavMesh::~dtNavMesh()
 		
 dtStatus dtNavMesh::init(const dtNavMeshParams* params)
 {
+	// Reject null, non-finite, or non-positive parameters before allocating or dividing by tile size.
+	if (!params || !dtVisfinite(params->orig) ||
+		!dmIsFinite(params->tileWidth) || params->tileWidth <= 0.0f ||
+		!dmIsFinite(params->tileHeight) || params->tileHeight <= 0.0f ||
+		params->maxTiles <= 0 || params->maxPolys <= 0)
+	{
+		return DT_FAILURE | DT_INVALID_PARAM;
+	}
+
+#ifndef DT_POLYREF64
+	const unsigned int tileBits = dtIlog2(dtNextPow2((unsigned int)params->maxTiles));
+	const unsigned int polyBits = dtIlog2(dtNextPow2((unsigned int)params->maxPolys));
+	// Validate bit budget up front: require at least 10 salt bits (tileBits + polyBits <= 22)
+	// so `32 - tileBits - polyBits` cannot unsigned-underflow and bypass the `m_saltBits < 10` check,
+	// and avoid allocating `m_tiles`/`m_posLookup` for invalid parameters.
+	if (tileBits + polyBits > 22)
+		return DT_FAILURE | DT_INVALID_PARAM;
+#endif
+
 	memcpy(&m_params, params, sizeof(dtNavMeshParams));
 	dtVcopy(m_orig, params->orig);
 	m_tileWidth = params->tileWidth;
@@ -237,10 +380,12 @@ dtStatus dtNavMesh::init(const dtNavMeshParams* params)
 	m_tiles = (dtMeshTile*)dtAlloc(sizeof(dtMeshTile)*m_maxTiles, DT_ALLOC_PERM);
 	if (!m_tiles)
 		return DT_FAILURE | DT_OUT_OF_MEMORY;
+	// Zero-initialize `m_tiles` before allocating `m_posLookup` so `~dtNavMesh()`
+	// never inspects uninitialized tile flags if `m_posLookup` allocation fails.
+	memset((void*)m_tiles, 0, sizeof(dtMeshTile)*m_maxTiles);
 	m_posLookup = (dtMeshTile**)dtAlloc(sizeof(dtMeshTile*)*m_tileLutSize, DT_ALLOC_PERM);
 	if (!m_posLookup)
 		return DT_FAILURE | DT_OUT_OF_MEMORY;
-	memset((void*)m_tiles, 0, sizeof(dtMeshTile)*m_maxTiles);
 	memset((void*)m_posLookup, 0, sizeof(dtMeshTile*)*m_tileLutSize);
 	m_nextFree = 0;
 	for (int i = m_maxTiles-1; i >= 0; --i)
@@ -252,8 +397,8 @@ dtStatus dtNavMesh::init(const dtNavMeshParams* params)
 	
 	// Init ID generator values.
 #ifndef DT_POLYREF64
-	m_tileBits = dtIlog2(dtNextPow2((unsigned int)params->maxTiles));
-	m_polyBits = dtIlog2(dtNextPow2((unsigned int)params->maxPolys));
+	m_tileBits = tileBits;
+	m_polyBits = polyBits;
 
     // Ensure that the bits of poly ref do not overflow.
     dtAssert(m_tileBits + m_polyBits <= 31);
@@ -270,7 +415,9 @@ dtStatus dtNavMesh::init(const dtNavMeshParams* params)
 
 dtStatus dtNavMesh::init(unsigned char* data, const int dataSize, const int flags)
 {
-	// Make sure the data is in right format.
+	// Make sure the buffer is large enough to read dtMeshHeader before dereferencing.
+	if (!data || dataSize < (int)sizeof(dtMeshHeader))
+		return DT_FAILURE | DT_INVALID_PARAM;
 	dtMeshHeader* header = (dtMeshHeader*)data;
 	if (header->magic != DT_NAVMESH_MAGIC)
 		return DT_FAILURE | DT_WRONG_MAGIC;
@@ -914,12 +1061,17 @@ int dtNavMesh::queryPolygonsInTile(const dtMeshTile* tile, const float* qmin, co
 dtStatus dtNavMesh::addTile(unsigned char* data, int dataSize, int flags,
 							dtTileRef lastRef, dtTileRef* result)
 {
-	// Make sure the data is in right format.
+	// Make sure the data is in right format and all sections fit within `dataSize`
+	// before mutating tile slots or patching section pointers.
+	if (!data || dataSize < (int)sizeof(dtMeshHeader))
+		return DT_FAILURE | DT_INVALID_PARAM;
 	dtMeshHeader* header = (dtMeshHeader*)data;
 	if (header->magic != DT_NAVMESH_MAGIC)
 		return DT_FAILURE | DT_WRONG_MAGIC;
 	if (header->version != DT_NAVMESH_VERSION)
 		return DT_FAILURE | DT_WRONG_VERSION;
+	if (!validateTileData(data, header, dataSize))
+		return DT_FAILURE | DT_INVALID_PARAM;
 
 #ifndef DT_POLYREF64
 	// Do not allow adding more polygons than specified in the NavMesh's maxPolys constraint.
@@ -1196,8 +1348,9 @@ const dtMeshTile* dtNavMesh::getTile(int i) const
 
 void dtNavMesh::calcTileLoc(const float* pos, int* tx, int* ty) const
 {
-	*tx = (int)floorf((pos[0]-m_orig[0]) / m_tileWidth);
-	*ty = (int)floorf((pos[2]-m_orig[2]) / m_tileHeight);
+	// Use deterministic floor for cross-platform consistency.
+	*tx = (int)dmFloor((pos[0]-m_orig[0]) / m_tileWidth);
+	*ty = (int)dmFloor((pos[2]-m_orig[2]) / m_tileHeight);
 }
 
 dtStatus dtNavMesh::getTileAndPolyByRef(const dtPolyRef ref, const dtMeshTile** tile, const dtPoly** poly) const
@@ -1252,7 +1405,8 @@ dtStatus dtNavMesh::removeTile(dtTileRef ref, unsigned char** data, int* dataSiz
 	if ((int)tileIndex >= m_maxTiles)
 		return DT_FAILURE | DT_INVALID_PARAM;
 	dtMeshTile* tile = &m_tiles[tileIndex];
-	if (tile->salt != tileSalt)
+	// Guard against unoccupied slots whose initial salt matches `tileSalt` (avoid null `tile->header` dereference).
+	if (tile->salt != tileSalt || !tile->header)
 		return DT_FAILURE | DT_INVALID_PARAM;
 	
 	// Remove tile from hash lookup.

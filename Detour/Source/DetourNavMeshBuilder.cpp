@@ -279,13 +279,18 @@ static unsigned char classifyOffMeshPoint(const float* pt, const float* bmin, co
 /// @see dtNavMesh, dtNavMesh::addTile()
 bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData, int* outDataSize)
 {
-	if (params->nvp > DT_VERTS_PER_POLYGON)
+	// Validate required parameters and prevent division by zero in `1.0f / params->cs`
+	// and negative/under-minimum polygon vertex counts.
+	if (!params || !outData || !outDataSize)
 		return false;
-	if (params->vertCount >= 0xffff)
+	if (params->nvp < 3 || params->nvp > DT_VERTS_PER_POLYGON)
 		return false;
-	if (!params->vertCount || !params->verts)
+	if (params->vertCount <= 0 || params->vertCount >= 0xffff || !params->verts)
 		return false;
-	if (!params->polyCount || !params->polys)
+	if (params->polyCount <= 0 || params->polyCount >= 0xffff || !params->polys)
+		return false;
+	if (!dmIsFinite(params->cs) || params->cs <= 0.0f ||
+		!dmIsFinite(params->ch) || params->ch <= 0.0f)
 		return false;
 
 	const int nvp = params->nvp;
@@ -361,6 +366,12 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 	// Off-mesh connections are stored as polygons, adjust values.
 	const int totPolyCount = params->polyCount + storedOffMeshConCount;
 	const int totVertCount = params->vertCount + storedOffMeshConCount*2;
+	// Poly and vertex indices are stored as 16-bit unsigned shorts (0xffff is MESH_NULL_IDX).
+	if (totPolyCount >= 0xffff || totVertCount >= 0xffff)
+	{
+		dtFree(offMeshConClass);
+		return false;
+	}
 	
 	// Find portal edges which are at tile borders.
 	int edgeCount = 0;
@@ -402,6 +413,12 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 				nv++;
 			}
 			ndv -= nv;
+			// Reject malformed detail meshes whose total vertex count is smaller than the poly's vertex count.
+			if (ndv < 0)
+			{
+				dtFree(offMeshConClass);
+				return false;
+			}
 			uniqueDetailVertCount += ndv;
 		}
 	}
@@ -584,11 +601,13 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 			dtl.triBase = (unsigned int)params->detailMeshes[i*4+2];
 			dtl.triCount = (unsigned char)params->detailMeshes[i*4+3];
 			// Copy vertices except the first 'nv' verts which are equal to nav poly verts.
-			auto offset = (unsigned short)(ndv - nv);
-			if (offset && (vbase + offset < params->detailVertsCount))
+			// Validate both source (`detailVerts`) and destination (`navDVerts`) bounds to avoid out-of-bounds memcpy.
+			if (ndv > nv && params->detailVerts &&
+				vb >= 0 && vb <= params->detailVertsCount - ndv &&
+				vbase <= uniqueDetailVertCount - (ndv - nv))
 			{
-				memcpy(&navDVerts[vbase*3], &params->detailVerts[(vb+nv)*3], sizeof(float)*3* offset);
-				vbase += offset;
+				memcpy(&navDVerts[vbase*3], &params->detailVerts[(vb+nv)*3], sizeof(float)*3*(ndv-nv));
+				vbase += (unsigned short)(ndv-nv);
 			}
 		}
 		// Store triangles.
@@ -658,8 +677,64 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 	return true;
 }
 
-bool dtNavMeshHeaderSwapEndian(unsigned char* data, const int /*dataSize*/)
+// Validates that serialized tile counts are non-negative and that all 9
+// 4-byte-aligned sections fit within `dataSize` without integer overflow.
+static bool checkedSwapSectionSize(int count, size_t elemSize, size_t& out)
 {
+	if (count < 0)
+		return false;
+	const size_t maxSize = (size_t)-1;
+	const size_t c = (size_t)count;
+	if (elemSize != 0 && c > (maxSize - 3) / elemSize)
+		return false;
+	out = (c * elemSize + 3) & ~(size_t)3;
+	return true;
+}
+
+static bool checkedSwapAddSize(size_t a, size_t b, size_t& out)
+{
+	const size_t maxSize = (size_t)-1;
+	if (a > maxSize - b)
+		return false;
+	out = a + b;
+	return true;
+}
+
+static bool validateSwapTileLayout(const dtMeshHeader* header, int dataSize)
+{
+	if (!header || dataSize < (int)sizeof(dtMeshHeader))
+		return false;
+	if (header->vertCount <= 0 || header->polyCount <= 0 || header->maxLinkCount <= 0)
+		return false;
+
+	size_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0, s8 = 0;
+	if (!checkedSwapSectionSize(1, sizeof(dtMeshHeader), s0) ||
+		!checkedSwapSectionSize(header->vertCount, sizeof(float) * 3, s1) ||
+		!checkedSwapSectionSize(header->polyCount, sizeof(dtPoly), s2) ||
+		!checkedSwapSectionSize(header->maxLinkCount, sizeof(dtLink), s3) ||
+		!checkedSwapSectionSize(header->detailMeshCount, sizeof(dtPolyDetail), s4) ||
+		!checkedSwapSectionSize(header->detailVertCount, sizeof(float) * 3, s5) ||
+		!checkedSwapSectionSize(header->detailTriCount, sizeof(unsigned char) * 4, s6) ||
+		!checkedSwapSectionSize(header->bvNodeCount, sizeof(dtBVNode), s7) ||
+		!checkedSwapSectionSize(header->offMeshConCount, sizeof(dtOffMeshConnection), s8))
+		return false;
+
+	size_t total = 0;
+	if (!checkedSwapAddSize(total, s0, total) || !checkedSwapAddSize(total, s1, total) ||
+		!checkedSwapAddSize(total, s2, total) || !checkedSwapAddSize(total, s3, total) ||
+		!checkedSwapAddSize(total, s4, total) || !checkedSwapAddSize(total, s5, total) ||
+		!checkedSwapAddSize(total, s6, total) || !checkedSwapAddSize(total, s7, total) ||
+		!checkedSwapAddSize(total, s8, total))
+		return false;
+
+	return total <= (size_t)dataSize;
+}
+
+bool dtNavMeshHeaderSwapEndian(unsigned char* data, const int dataSize)
+{
+	// Ensure the buffer can hold dtMeshHeader before reading or swapping fields.
+	if (!data || dataSize < (int)sizeof(dtMeshHeader))
+		return false;
 	dtMeshHeader* header = (dtMeshHeader*)data;
 	
 	int swappedMagic = DT_NAVMESH_MAGIC;
@@ -710,13 +785,18 @@ bool dtNavMeshHeaderSwapEndian(unsigned char* data, const int /*dataSize*/)
 /// Call #dtNavMeshHeaderSwapEndian() first on the data if the data is expected to be in wrong endianness 
 /// to start with. Call #dtNavMeshHeaderSwapEndian() after the data has been swapped if converting from 
 /// native to foreign endianness.
-bool dtNavMeshDataSwapEndian(unsigned char* data, const int /*dataSize*/)
+bool dtNavMeshDataSwapEndian(unsigned char* data, const int dataSize)
 {
-	// Make sure the data is in right format.
+	// Make sure the buffer is large enough and all 9 sections fit within `dataSize`
+	// before advancing pointers and swapping data in-place.
+	if (!data || dataSize < (int)sizeof(dtMeshHeader))
+		return false;
 	dtMeshHeader* header = (dtMeshHeader*)data;
 	if (header->magic != DT_NAVMESH_MAGIC)
 		return false;
 	if (header->version != DT_NAVMESH_VERSION)
+		return false;
+	if (!validateSwapTileLayout(header, dataSize))
 		return false;
 	
 	// Patch header pointers.

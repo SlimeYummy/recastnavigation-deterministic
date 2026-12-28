@@ -76,6 +76,13 @@ bool rcErodeWalkableArea(rcContext* context, const int erosionRadius, rcCompactH
 {
 	rcAssert(context != NULL);
 
+	// Reject negative radius (unsigned char wraparound) and treat empty heightfields as a no-op
+	// so `rcAlloc(0)` cannot return NULL and falsely report OOM on some platforms.
+	if (erosionRadius < 0)
+		return false;
+	if (compactHeightfield.spanCount == 0)
+		return true;
+
 	const int xSize = compactHeightfield.width;
 	const int zSize = compactHeightfield.height;
 	const int& zStride = xSize; // For readability
@@ -289,6 +296,10 @@ bool rcErodeWalkableArea(rcContext* context, const int erosionRadius, rcCompactH
 bool rcMedianFilterWalkableArea(rcContext* context, rcCompactHeightfield& compactHeightfield)
 {
 	rcAssert(context);
+
+	// Empty heightfields need no filtering; avoids platform-dependent `rcAlloc(0) == NULL` false OOM.
+	if (compactHeightfield.spanCount == 0)
+		return true;
 	
 	const int xSize = compactHeightfield.width;
 	const int zSize = compactHeightfield.height;

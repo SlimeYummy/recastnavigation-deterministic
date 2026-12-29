@@ -17,7 +17,9 @@
 //
 
 #include "PartitionedMesh.h"
+#include "Deterministic.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 
@@ -30,18 +32,29 @@ struct IndexedBounds
 
 namespace
 {
+// Compare floats without integer truncation (upstream `static_cast<int>(a - b)`
+// collapses differences < 1.0 to 0 and can overflow on large coordinates).
 int compareMinX(const void* va, const void* vb)
 {
-	return static_cast<int>(static_cast<const IndexedBounds*>(va)->bmin[0] - static_cast<const IndexedBounds*>(vb)->bmin[0]);
+	const float a = static_cast<const IndexedBounds*>(va)->bmin[0];
+	const float b = static_cast<const IndexedBounds*>(vb)->bmin[0];
+	if (a < b) return -1;
+	if (a > b) return 1;
+	return 0;
 }
 
 int compareMinY(const void* va, const void* vb)
 {
-	return static_cast<int>(static_cast<const IndexedBounds*>(va)->bmin[1] - static_cast<const IndexedBounds*>(vb)->bmin[1]);
+	const float a = static_cast<const IndexedBounds*>(va)->bmin[1];
+	const float b = static_cast<const IndexedBounds*>(vb)->bmin[1];
+	if (a < b) return -1;
+	if (a > b) return 1;
+	return 0;
 }
 
 /// Calculates the total extent of all bounds in the given index range
-void calcTotalBounds(const std::vector<IndexedBounds> bounds, const int start, const int end, float* outBMin, float* outBMax)
+// Pass `bounds` by const reference to avoid O(N) vector copies at every node.
+void calcTotalBounds(const std::vector<IndexedBounds>& bounds, const int start, const int end, float* outBMin, float* outBMax)
 {
 	outBMin[0] = bounds[start].bmin[0];
 	outBMin[1] = bounds[start].bmin[1];
@@ -60,8 +73,9 @@ void calcTotalBounds(const std::vector<IndexedBounds> bounds, const int start, c
 	}
 }
 
+// Pass `triBounds` by reference so in-place sorting persists without deep copies per recursion.
 void subdivide(
-	std::vector<IndexedBounds> triBounds,
+	std::vector<IndexedBounds>& triBounds,
 	int imin,
 	int imax,
 	int trisPerChunk,
@@ -109,8 +123,8 @@ void subdivide(
 		float xLength = node.bmax[0] - node.bmin[0];
 		float yLength = node.bmax[1] - node.bmin[1];
 
-		// Sort along the longest axis
-		qsort(
+		// Sort along the longest axis using deterministic qsort.
+		dmQsort(
 			triBounds.data() + imin,
 			static_cast<size_t>(numTriBoundsInRange),
 			sizeof(IndexedBounds),
@@ -142,7 +156,8 @@ bool checkOverlapSegment(const float p[2], const float q[2], const float bmin[2]
 	for (int i = 0; i < 2; i++)
 	{
 		static const float EPSILON = 1e-6f;
-		if (fabsf(d[i]) < EPSILON)
+		// Use deterministic abs for cross-platform consistency.
+		if (dmAbs(d[i]) < EPSILON)
 		{
 			// Ray is parallel to slab. No hit if origin not within slab
 			if (p[i] < bmin[i] || p[i] > bmax[i])
@@ -182,6 +197,16 @@ bool checkOverlapSegment(const float p[2], const float q[2], const float bmin[2]
 
 void PartitionedMesh::PartitionMesh(const float* verts, const int* tris, int numTris, int trisPerChunk)
 {
+	// Guard against empty meshes or non-positive chunk size to avoid division by zero or OOB indexing.
+	if (!verts || !tris || numTris <= 0 || trisPerChunk <= 0)
+	{
+		nodes.clear();
+		this->tris.clear();
+		nnodes = 0;
+		maxTrisPerChunk = 0;
+		return;
+	}
+
 	// Calculate the XZ bounds of every triangle.
 	std::vector<IndexedBounds> triBounds;
 	triBounds.resize(numTris);
@@ -204,14 +229,15 @@ void PartitionedMesh::PartitionMesh(const float* verts, const int* tris, int num
 		}
 	}
 
-	// Build tree
-	int numChunks = static_cast<int>(ceilf(static_cast<float>(numTris) / static_cast<float>(trisPerChunk)));
+	// Build tree using deterministic ceil.
+	int numChunks = static_cast<int>(dmCeil(static_cast<float>(numTris) / static_cast<float>(trisPerChunk)));
 	nodes.resize(numChunks * 4);
 	this->tris.resize(numTris * 3);
 	int curTri = 0;
 	int curNode = 0;
 	subdivide(triBounds, 0, numTris, trisPerChunk, curNode, nodes.data(), numChunks * 4, curTri, this->tris.data(), tris);
 	nnodes = curNode;
+	nodes.resize(curNode);
 
 	// Calc max tris per chunk.
 	maxTrisPerChunk = 0;

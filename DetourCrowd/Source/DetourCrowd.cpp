@@ -350,10 +350,14 @@ dtCrowd::~dtCrowd()
 
 void dtCrowd::purge()
 {
-	for (int i = 0; i < m_maxAgents; ++i)
-		m_agents[i].~dtCrowdAgent();
-	dtFree(m_agents);
-	m_agents = 0;
+	// Guard against null `m_agents` if init() failed after setting `m_maxAgents`.
+	if (m_agents)
+	{
+		for (int i = 0; i < m_maxAgents; ++i)
+			m_agents[i].~dtCrowdAgent();
+		dtFree(m_agents);
+		m_agents = 0;
+	}
 	m_maxAgents = 0;
 	
 	dtFree(m_activeAgents);
@@ -381,6 +385,10 @@ void dtCrowd::purge()
 bool dtCrowd::init(const int maxAgents, const float maxAgentRadius, dtNavMesh* nav)
 {
 	purge();
+
+	// Reject invalid dimensions before allocating pools or dividing by cell size in dtProximityGrid.
+	if (maxAgents <= 0 || !dmIsFinite(maxAgentRadius) || maxAgentRadius <= 0.0f || !nav)
+		return false;
 	
 	m_maxAgents = maxAgents;
 	m_maxAgentRadius = maxAgentRadius;
@@ -429,6 +437,14 @@ bool dtCrowd::init(const int maxAgents, const float maxAgentRadius, dtNavMesh* n
 	m_agents = (dtCrowdAgent*)dtAlloc(sizeof(dtCrowdAgent)*m_maxAgents, DT_ALLOC_PERM);
 	if (!m_agents)
 		return false;
+
+	// Construct every slot immediately so purge() can safely run ~dtCrowdAgent()
+	// on all `m_maxAgents` entries if any subsequent allocation or corridor.init() fails.
+	for (int i = 0; i < m_maxAgents; ++i)
+	{
+		new(&m_agents[i]) dtCrowdAgent();
+		m_agents[i].active = false;
+	}
 	
 	m_activeAgents = (dtCrowdAgent**)dtAlloc(sizeof(dtCrowdAgent*)*m_maxAgents, DT_ALLOC_PERM);
 	if (!m_activeAgents)
@@ -440,8 +456,6 @@ bool dtCrowd::init(const int maxAgents, const float maxAgentRadius, dtNavMesh* n
 	
 	for (int i = 0; i < m_maxAgents; ++i)
 	{
-		new(&m_agents[i]) dtCrowdAgent();
-		m_agents[i].active = false;
 		if (!m_agents[i].corridor.init(m_maxPathResult))
 			return false;
 	}
@@ -482,7 +496,8 @@ int dtCrowd::getAgentCount() const
 /// @par
 /// 
 /// Agents in the pool may not be in use.  Check #dtCrowdAgent.active before using the returned object.
-const dtCrowdAgent* dtCrowd::getAgent(const int idx)
+// Marked const: read-only lookup, matching getAgentCount()/getFilter().
+const dtCrowdAgent* dtCrowd::getAgent(const int idx) const
 {
 	if (idx < 0 || idx >= m_maxAgents)
 		return 0;
@@ -502,6 +517,11 @@ void dtCrowd::updateAgentParameters(const int idx, const dtCrowdAgentParams* par
 {
 	if (idx < 0 || idx >= m_maxAgents)
 		return;
+	// Prevent out-of-bounds indexing into `m_filters` and `m_obstacleQueryParams`.
+	if (!params ||
+		params->queryFilterType >= DT_CROWD_MAX_QUERY_FILTER_TYPE ||
+		params->obstacleAvoidanceType >= DT_CROWD_MAX_OBSTAVOIDANCE_PARAMS)
+		return;
 	memcpy(&m_agents[idx].params, params, sizeof(dtCrowdAgentParams));
 }
 
@@ -510,6 +530,11 @@ void dtCrowd::updateAgentParameters(const int idx, const dtCrowdAgentParams* par
 /// The agent's position will be constrained to the surface of the navigation mesh.
 int dtCrowd::addAgent(const float* pos, const dtCrowdAgentParams* params)
 {
+	// Validate params before claiming a slot so invalid filter/avoidance indices never enter the crowd.
+	if (!pos || !params ||
+		params->queryFilterType >= DT_CROWD_MAX_QUERY_FILTER_TYPE ||
+		params->obstacleAvoidanceType >= DT_CROWD_MAX_OBSTAVOIDANCE_PARAMS)
+		return -1;
 	// Find empty slot.
 	int idx = -1;
 	for (int i = 0; i < m_maxAgents; ++i)
@@ -1208,8 +1233,8 @@ void dtCrowd::update(const float dt, dtCrowdAgentDebugInfo* debug)
 			dtVscale(dvel, dvel, ag->desiredSpeed * speedScale);
 		}
 
-		// Separation
-		if (ag->params.updateFlags & DT_CROWD_SEPARATION)
+		// Separation (guard `collisionQueryRange > 0` to avoid division by zero).
+		if ((ag->params.updateFlags & DT_CROWD_SEPARATION) && ag->params.collisionQueryRange > 0.0f)
 		{
 			const float separationDist = ag->params.collisionQueryRange; 
 			const float invSeparationDist = 1.0f / separationDist; 

@@ -262,7 +262,8 @@ public:
 	/// Gets the specified agent from the pool.
 	///	 @param[in]		idx		The agent index. [Limits: 0 <= value < #getAgentCount()]
 	/// @return The requested agent.
-	const dtCrowdAgent* getAgent(const int idx);
+	// Marked const: read-only lookup, matching getAgentCount()/getFilter() and allowing shared borrows in Rust.
+	const dtCrowdAgent* getAgent(const int idx) const;
 
 	/// Gets the specified agent from the pool.
 	///	 @param[in]		idx		The agent index. [Limits: 0 <= value < #getAgentCount()]

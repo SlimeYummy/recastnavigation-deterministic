@@ -497,8 +497,8 @@ inline void dtNormalize2D(float* v)
 inline void dtRorate2D(float* dest, const float* v, float ang)
 {
 	DmSinCos cs = dmSinCos(ang);
-	float c = cs.sin;
-	float s = cs.cos;
+	float c = cs.cos;
+	float s = cs.sin;
 	dest[0] = v[0]*c - v[2]*s;
 	dest[2] = v[0]*s + v[2]*c;
 	dest[1] = v[1];
@@ -534,8 +534,8 @@ int dtObstacleAvoidanceQuery::sampleVelocityAdaptive(const float* pos, const flo
 	const int nr = dtClamp(nrings, 1, DT_MAX_PATTERN_RINGS);
 	const float da = (1.0f/nd) * DT_PI*2;
 	DmSinCos cs = dmSinCos(da);
-	float ca = cs.sin;
-	float sa = cs.cos;
+	float ca = cs.cos;
+	float sa = cs.sin;
 
 	// desired direction
 	float ddir[6];
